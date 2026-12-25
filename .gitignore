@@ -1,0 +1,18 @@
+# Virtual environment
+.venv/
+venv/
+env/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Auto-downloaded MediaPipe models (fetched automatically on first run)
+models/
+
+# OS / editor noise
+.DS_Store
+.vscode/
+.idea/
+*.part
