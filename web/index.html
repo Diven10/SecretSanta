@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <title>Secret Santa</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <main class="stage">
+      <div class="frame-wrap">
+        <video id="video" playsinline muted autoplay></video>
+        <canvas id="canvas" width="720" height="1280"></canvas>
+
+        <!-- Minimal warm start overlay (unlocks camera & audio on iOS/Android) -->
+        <div id="start-overlay" class="overlay">
+          <div class="start-card">
+            <p class="kicker">for you</p>
+            <h1>Secret Santa</h1>
+            <p class="sub">An interactive holiday gift.<br />Allow your camera to unwrap it with your smile &amp; hands.</p>
+            <button id="start-btn" class="btn-primary">Open Gift</button>
+            <p id="status-msg" class="status"></p>
+          </div>
+        </div>
+      </div>
+
+      <!-- Subtle creator corner buttons (for desktop & mobile testing) -->
+      <div class="corner-controls">
+        <button id="btn-landmarks" title="Toggle landmarks (L)">L</button>
+        <button id="btn-clear" title="Clear sparkler (C)">C</button>
+        <button id="btn-skip" title="Skip step (Space)">→</button>
+        <button id="btn-reset" title="Reset (R)">↺</button>
+      </div>
+    </main>
+
+    <script type="module" src="app.js"></script>
+  </body>
+</html>
