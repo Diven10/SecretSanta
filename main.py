@@ -318,12 +318,19 @@ class SecretSantaARApp:
         if self.hat_worn and tracking.face.detected and tracking.face.forehead_xy is not None:
             fx, fy = tracking.face.forehead_xy
             hat_scale = (tracking.face.head_width / self.spr_hat.shape[1]) * config.HAT_SCALE_MULTIPLIER
-            hat_scale = max(0.38, min(1.85, hat_scale))
+            hat_scale = max(0.38, min(1.65, hat_scale))
+            # Rotate around the fur brim center (299, 382) inside 640x500 santa_hat.png
+            brim_dx = (299.0 - self.spr_hat.shape[1] * 0.5) * hat_scale
+            brim_dy = (382.0 - self.spr_hat.shape[0] * 0.5) * hat_scale
+            rad = math.radians(tracking.face.head_roll_deg)
+            c, s = math.cos(rad), math.sin(rad)
+            draw_x = fx - (brim_dx * c - brim_dy * s)
+            draw_y = fy - (brim_dx * s + brim_dy * c)
             overlay_bgra(
                 frame,
                 self.spr_hat,
-                fx,
-                fy - 58 * hat_scale,
+                draw_x,
+                draw_y,
                 scale=hat_scale,
                 angle_deg=tracking.face.head_roll_deg,
             )

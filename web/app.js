@@ -23,7 +23,10 @@ const RIBBON_PULL_PX = 145;
 const LID_LIFT_PX = 115;
 
 const HAT_SNAP_RADIUS_PX = 195;
-const HAT_SCALE_MULTIPLIER = 2.18;
+const HAT_SCALE_MULTIPLIER = 1.92;
+// Exact pixel center of the white fur brim inside assets/santa_hat.png (640x500)
+const HAT_BRIM_OFFSET_X = 299 - 320; // -21px (pom-pom extends right)
+const HAT_BRIM_OFFSET_Y = 382 - 250; // +132px (brim sits near bottom)
 
 const SPARKLER_MAX_PTS = 160;
 const SPARKLER_FADE_S = 4.5;
@@ -137,6 +140,20 @@ function drawSprite(img, cx, cy, scale = 1, angleDeg = 0, opacity = 1) {
   const sw = img.width * scale;
   const sh = img.height * scale;
   ctx.drawImage(img, -sw / 2, -sh / 2, sw, sh);
+  ctx.restore();
+}
+
+function drawHatOnForehead(img, fx, fy, scale, rollDeg) {
+  if (!img || scale <= 0.01) return;
+  // Rotate directly around the fur brim center so tilting your head keeps it pinned!
+  ctx.save();
+  ctx.translate(fx, fy);
+  ctx.rotate((rollDeg * Math.PI) / 180);
+  const sw = img.width * scale;
+  const sh = img.height * scale;
+  const pivotX = (img.width / 2 + HAT_BRIM_OFFSET_X) * scale;
+  const pivotY = (img.height / 2 + HAT_BRIM_OFFSET_Y) * scale;
+  ctx.drawImage(img, -pivotX, -pivotY, sw, sh);
   ctx.restore();
 }
 
@@ -853,7 +870,7 @@ function runTracking(now, dt) {
         const upX = Math.sin((roll * Math.PI) / 180);
         const upY = -Math.cos((roll * Math.PI) / 180);
 
-        smoothForehead = ema2(smoothForehead, fh[0] + upX * rawW * 0.14, fh[1] + upY * rawW * 0.14, 0.32);
+        smoothForehead = ema2(smoothForehead, fh[0] + upX * rawW * 0.05, fh[1] + upY * rawW * 0.05, 0.32);
         headWidthEma = headWidthEma == null ? rawW : 0.3 * rawW + 0.7 * headWidthEma;
         headRollEma = headRollEma == null ? roll : 0.3 * roll + 0.7 * headRollEma;
         latestFace = {
@@ -959,11 +976,11 @@ function tick(now) {
   runTracking(now, dt);
   drawMirroredVideo();
 
-  // Persistent worn Santa Hat
+  // Persistent worn Santa Hat (pinned cleanly to brim center!)
   if (hatWorn && latestFace.detected && latestFace.forehead) {
     const [fx, fy] = latestFace.forehead;
-    const hatScale = clamp((latestFace.headWidth / sprites.hat.width) * HAT_SCALE_MULTIPLIER, 0.38, 1.85);
-    drawSprite(sprites.hat, fx, fy - 58 * hatScale, hatScale, latestFace.roll);
+    const hatScale = clamp((latestFace.headWidth / sprites.hat.width) * HAT_SCALE_MULTIPLIER, 0.38, 1.65);
+    drawHatOnForehead(sprites.hat, fx, fy, hatScale, latestFace.roll);
   }
 
   // Flying ribbon animation

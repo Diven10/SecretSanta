@@ -184,8 +184,8 @@ class VisionTracker:
         # Slightly shift anchor upward along the head normal so the hat brim sits above eyebrows
         up_x = math.sin(math.radians(roll_deg))
         up_y = -math.cos(math.radians(roll_deg))
-        anchor_x = forehead.x * w + up_x * (raw_head_w * 0.14)
-        anchor_y = forehead.y * h + up_y * (raw_head_w * 0.14)
+        anchor_x = forehead.x * w + up_x * (raw_head_w * 0.05)
+        anchor_y = forehead.y * h + up_y * (raw_head_w * 0.05)
 
         fx, fy = self._forehead_smoother.update(anchor_x, anchor_y)
         if self._head_width_ema is None:
