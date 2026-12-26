@@ -695,9 +695,9 @@ class SecretSantaARApp:
 
         gx, gy = self.spawn_pos
         pull_d = self._dist((gx, gy), (ax, ay))
-        pull_ratio = min(1.0, pull_d / 95.0)
+        pull_ratio = min(1.0, pull_d / 58.0)
 
-        if self.spawn_grabbed and pull_d > 95.0:
+        if self.spawn_grabbed and pull_d > 58.0:
             self.spawn_grabbed = False
             self.gift_unwrapped = True
             self.active_gift = gid
@@ -771,19 +771,31 @@ class SecretSantaARApp:
         hand = tracking.hand
         if hand.detected and hand.pinch_xy is not None and hand.is_pinching:
             px, py = hand.pinch_xy
-            if not self.hat_grabbed and self._dist((px, py), (self.hat_pos[0], self.hat_pos[1])) < 150:
+            if not self.hat_grabbed and self._dist((px, py), (self.hat_pos[0], self.hat_pos[1])) < 190:
                 self.hat_grabbed = True
             if self.hat_grabbed:
                 self.hat_pos[0] = px
                 self.hat_pos[1] = py
+                # Auto-snap immediately when near forehead — no finicky release!
+                if tracking.face.detected and tracking.face.forehead_xy is not None:
+                    if self._dist((self.hat_pos[0], self.hat_pos[1]), tracking.face.forehead_xy) < config.HAT_SNAP_RADIUS_PX:
+                        self.hat_grabbed = False
+                        self.hat_worn = True
+                        self.sound.play("snap")
+                        self.particles.spawn_spark(tracking.face.forehead_xy[0], tracking.face.forehead_xy[1], count=24)
+                        return
         elif self.hat_grabbed:
             self.hat_grabbed = False
-            if tracking.face.detected and tracking.face.forehead_xy is not None:
-                if self._dist((self.hat_pos[0], self.hat_pos[1]), tracking.face.forehead_xy) < config.HAT_SNAP_RADIUS_PX:
-                    self.hat_worn = True
-                    self.sound.play("snap")
+            if self.hat_pos[1] < 540 or (
+                tracking.face.detected
+                and tracking.face.forehead_xy is not None
+                and self._dist((self.hat_pos[0], self.hat_pos[1]), tracking.face.forehead_xy) < config.HAT_SNAP_RADIUS_PX + 40
+            ):
+                self.hat_worn = True
+                self.sound.play("snap")
+                if tracking.face.forehead_xy is not None:
                     self.particles.spawn_spark(tracking.face.forehead_xy[0], tracking.face.forehead_xy[1], count=24)
-                    return
+                return
 
         # Snap instantly while hovering near forehead even before release? No, prompt says release near forehead.
         if not self.hat_grabbed:

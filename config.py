@@ -27,24 +27,24 @@ TARGET_FPS = 30
 CAMERA_INDEX = 0
 
 # Hand tracking & pinch hysteresis thresholds
-EMA_ALPHA = 0.35
-PINCH_GRAB_PX = 35.0
-PINCH_RELEASE_PX = 50.0
+EMA_ALPHA = 0.42
+PINCH_GRAB_PX = 62.0
+PINCH_RELEASE_PX = 88.0
 
 # Face tracking & smile unlock settings
-SMILE_THRESHOLD = 0.42
-SMILE_CHARGE_RATE = 0.55      # per second when smiling
-SMILE_DECAY_RATE = 0.25       # per second when not smiling
-SMILE_HOLD_SECONDS = 0.70     # hold at 100% before shattering padlock
+SMILE_THRESHOLD = 0.28
+SMILE_CHARGE_RATE = 0.85      # per second when smiling
+SMILE_DECAY_RATE = 0.14       # per second when not smiling
+SMILE_HOLD_SECONDS = 0.45     # hold at 100% before shattering padlock
 
 # Gift box interaction thresholds
 BOX_CENTER_X = CANVAS_WIDTH // 2
 BOX_CENTER_Y = 855
-RIBBON_PULL_PX = 150.0
-LID_LIFT_PX = 120.0
+RIBBON_PULL_PX = 95.0
+LID_LIFT_PX = 75.0
 
 # Gift 1: Santa Hat snap settings
-HAT_SNAP_RADIUS_PX = 185.0
+HAT_SNAP_RADIUS_PX = 240.0
 HAT_SCALE_MULTIPLIER = 1.92
 
 # Gift 2: Neon Sparkler Wand settings

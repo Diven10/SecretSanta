@@ -10,19 +10,19 @@ const H = 1280;
 const BOX_CX = W / 2;
 const BOX_CY = 855;
 
-const EMA_ALPHA = 0.35;
-const PINCH_GRAB_PX = 44;
-const PINCH_RELEASE_PX = 62;
+const EMA_ALPHA = 0.42;
+const PINCH_GRAB_PX = 68;
+const PINCH_RELEASE_PX = 95;
 
-const SMILE_THRESHOLD = 0.40;
-const SMILE_CHARGE_RATE = 0.56;
-const SMILE_DECAY_RATE = 0.22;
-const SMILE_HOLD_S = 0.65;
+const SMILE_THRESHOLD = 0.28;
+const SMILE_CHARGE_RATE = 0.85;
+const SMILE_DECAY_RATE = 0.14;
+const SMILE_HOLD_S = 0.45;
 
-const RIBBON_PULL_PX = 145;
-const LID_LIFT_PX = 115;
+const RIBBON_PULL_PX = 95;
+const LID_LIFT_PX = 75;
 
-const HAT_SNAP_RADIUS_PX = 195;
+const HAT_SNAP_RADIUS_PX = 240;
 const HAT_SCALE_MULTIPLIER = 1.92;
 // Exact pixel center of the white fur brim inside assets/santa_hat.png (640x500)
 const HAT_BRIM_OFFSET_X = 299 - 320; // -21px (pom-pom extends right)
@@ -1136,9 +1136,9 @@ function tick(now) {
       }
       const [gx, gy] = spawnPos;
       const pull = dist(gx, gy, ax, ay);
-      const ratio = clamp(pull / 95, 0, 1);
+      const ratio = clamp(pull / 58, 0, 1);
 
-      if (spawnGrabbed && pull > 95) {
+      if (spawnGrabbed && pull > 58) {
         spawnGrabbed = false;
         giftUnwrapped = true;
         lastSwitchT = elapsed;
@@ -1176,14 +1176,23 @@ function tick(now) {
           const bob = Math.sin(elapsed * 2.5) * 8;
           if (grabPt) {
             const [px, py] = grabPt;
-            if (!hatGrabbed && dist(px, py, hatPos[0], hatPos[1]) < 150) hatGrabbed = true;
-            if (hatGrabbed) hatPos = [px, py];
+            if (!hatGrabbed && dist(px, py, hatPos[0], hatPos[1]) < 190) hatGrabbed = true;
+            if (hatGrabbed) {
+              hatPos = [px, py];
+              // Auto-snap right when brought near your forehead — no finicky release!
+              if (latestFace.detected && latestFace.forehead && dist(hatPos[0], hatPos[1], latestFace.forehead[0], latestFace.forehead[1]) < HAT_SNAP_RADIUS_PX) {
+                hatGrabbed = false;
+                hatWorn = true;
+                playSfx("snap");
+                spawnSpark(latestFace.forehead[0], latestFace.forehead[1], 24);
+              }
+            }
           } else if (hatGrabbed) {
             hatGrabbed = false;
-            if (latestFace.detected && latestFace.forehead && dist(hatPos[0], hatPos[1], latestFace.forehead[0], latestFace.forehead[1]) < HAT_SNAP_RADIUS_PX) {
+            if (hatPos[1] < 540 || (latestFace.detected && latestFace.forehead && dist(hatPos[0], hatPos[1], latestFace.forehead[0], latestFace.forehead[1]) < HAT_SNAP_RADIUS_PX + 40)) {
               hatWorn = true;
               playSfx("snap");
-              spawnSpark(latestFace.forehead[0], latestFace.forehead[1], 24);
+              if (latestFace.forehead) spawnSpark(latestFace.forehead[0], latestFace.forehead[1], 24);
             }
           }
           if (!hatGrabbed) {
