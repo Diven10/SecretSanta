@@ -2,5 +2,13 @@
   "outputDirectory": "web",
   "framework": null,
   "buildCommand": null,
-  "installCommand": null
+  "installCommand": null,
+  "headers": [
+    {
+      "source": "/assets/(.*)",
+      "headers": [
+        { "key": "Cache-Control", "value": "public, max-age=31536000, immutable" }
+      ]
+    }
+  ]
 }

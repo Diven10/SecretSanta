@@ -4,28 +4,28 @@ import {
   HandLandmarker,
 } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
 
-// ---- Config (mirrors config.py) ----
+// ---- Config ----
 const W = 720;
 const H = 1280;
 const BOX_CX = W / 2;
 const BOX_CY = 855;
 
 const EMA_ALPHA = 0.35;
-const PINCH_GRAB_PX = 42;
-const PINCH_RELEASE_PX = 60;
+const PINCH_GRAB_PX = 44;
+const PINCH_RELEASE_PX = 62;
 
 const SMILE_THRESHOLD = 0.40;
-const SMILE_CHARGE_RATE = 0.55;
+const SMILE_CHARGE_RATE = 0.56;
 const SMILE_DECAY_RATE = 0.22;
 const SMILE_HOLD_S = 0.65;
 
 const RIBBON_PULL_PX = 145;
 const LID_LIFT_PX = 115;
 
-const HAT_SNAP_RADIUS_PX = 185;
+const HAT_SNAP_RADIUS_PX = 195;
 const HAT_SCALE_MULTIPLIER = 2.18;
 
-const SPARKLER_MAX_PTS = 140;
+const SPARKLER_MAX_PTS = 160;
 const SPARKLER_FADE_S = 4.5;
 
 const VOUCHER_W = 500;
@@ -67,21 +67,45 @@ const foilCanvas = document.createElement("canvas");
 foilCanvas.width = VOUCHER_W;
 foilCanvas.height = VOUCHER_H;
 const foilCtx = foilCanvas.getContext("2d", { willReadFrequently: true });
+let foilBaselineCleared = 0;
 
-// ---- Audio (non-blocking HTML Audio) ----
-const sfx = {};
-for (const name of ["unlock", "ribbon", "pop", "snap", "sparkle", "confirm", "button"]) {
-  const a = new Audio(`assets/sfx/${name}.wav`);
-  a.preload = "auto";
-  sfx[name] = a;
-}
-function playSfx(name, vol = 0.65) {
-  const a = sfx[name];
-  if (!a) return;
+// ---- Web Audio API (zero-latency & iOS Safari unlocked!) ----
+let audioCtx = null;
+const audioBuffers = {};
+let audioMuted = false;
+
+async function initAudio() {
   try {
-    const clone = a.cloneNode();
-    clone.volume = Math.max(0, Math.min(1, vol));
-    clone.play().catch(() => {});
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    audioCtx = new AudioCtx();
+    if (audioCtx.state === "suspended") await audioCtx.resume();
+    await Promise.all(
+      ["unlock", "ribbon", "pop", "snap", "sparkle", "confirm", "button"].map(async (name) => {
+        try {
+          const resp = await fetch(`assets/sfx/${name}.wav`);
+          if (!resp.ok) return;
+          const arr = await resp.arrayBuffer();
+          audioBuffers[name] = await audioCtx.decodeAudioData(arr);
+        } catch {}
+      })
+    );
+  } catch {
+    audioCtx = null;
+  }
+}
+
+function playSfx(name, vol = 0.65) {
+  if (audioMuted || !audioCtx || !audioBuffers[name]) return;
+  try {
+    if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+    const src = audioCtx.createBufferSource();
+    src.buffer = audioBuffers[name];
+    const gain = audioCtx.createGain();
+    gain.gain.value = clamp(vol, 0, 1);
+    src.connect(gain);
+    gain.connect(audioCtx.destination);
+    src.start(0);
   } catch {}
 }
 
@@ -90,7 +114,7 @@ function loadImage(src) {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.onload = () => resolve(img);
-    img.onerror = reject;
+    img.onerror = () => reject(new Error(`Failed to load ${src}`));
     img.src = src;
   });
 }
@@ -98,6 +122,7 @@ function loadImage(src) {
 let sprites = {};
 let faceLandmarker = null;
 let handLandmarker = null;
+let rafId = null;
 
 // ---- Helpers ----
 const dist = (ax, ay, bx, by) => Math.hypot(ax - bx, ay - by);
@@ -121,7 +146,7 @@ function drawText(text, x, y, size = 20, color = "#fffaf2", weight = 500, alpha 
   ctx.font = `${weight} ${size}px -apple-system, BlinkMacSystemFont, "SF Pro Display", "Avenir Next", sans-serif`;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  ctx.shadowColor = "rgba(0,0,0,0.45)";
+  ctx.shadowColor = "rgba(0,0,0,0.48)";
   ctx.shadowBlur = 8;
   ctx.shadowOffsetY = 2;
   ctx.fillStyle = color;
@@ -284,6 +309,7 @@ function spawnShatter(x, y, count = 42) {
 }
 
 function spawnSpark(x, y, count = 3) {
+  if (particles.length > 420) return;
   const cols = ["#ffe388", "#ffd066", "#fff2c2", "#ffffff"];
   for (let i = 0; i < count; i++) {
     const ang = Math.random() * Math.PI * 2;
@@ -368,6 +394,12 @@ let smoothForehead = null;
 let headWidthEma = null;
 let headRollEma = null;
 let isPinching = false;
+let faceMissingTime = 0;
+let lastDetectTsMs = 0;
+
+// Touch/mouse pointer fallback state (works seamlessly on phones too!)
+let pointerDown = false;
+let pointerPt = null;
 
 function ema2(prev, x, y, a) {
   if (!prev) return [x, y];
@@ -418,19 +450,81 @@ let lastSparkSfx = -1;
 
 let lastScratchPt = null;
 let voucherPct = 0;
+let voucherEnteredAt = 0;
 
 const yesPos = [W / 2 - 124, 920];
 let noPos = [W / 2 + 128, 920];
 let noTarget = [W / 2 + 128, 920];
 let noLastDodge = -1;
 
+const replayPillPos = [W / 2, 1135];
+
+function countClearedFoilSamples() {
+  const data = foilCtx.getImageData(0, 0, VOUCHER_W, VOUCHER_H).data;
+  let cleared = 0;
+  let total = 0;
+  for (let i = 3; i < data.length; i += 16) {
+    total++;
+    if (data[i] < 40) cleared++;
+  }
+  return { cleared, total };
+}
+
 function resetFoil() {
   foilCtx.clearRect(0, 0, VOUCHER_W, VOUCHER_H);
   if (sprites.foil) {
     foilCtx.drawImage(sprites.foil, 0, 0, VOUCHER_W, VOUCHER_H);
   }
+  const { cleared } = countClearedFoilSamples();
+  foilBaselineCleared = cleared;
   lastScratchPt = null;
   voucherPct = 0;
+}
+
+function scratchAt(ix, iy) {
+  const lx = ix - (VOUCHER_CX - VOUCHER_W / 2);
+  const ly = iy - (VOUCHER_CY - VOUCHER_H / 2);
+  if (lx >= 0 && lx < VOUCHER_W && ly >= 0 && ly < VOUCHER_H) {
+    foilCtx.save();
+    foilCtx.globalCompositeOperation = "destination-out";
+    foilCtx.lineCap = "round";
+    if (lastScratchPt) {
+      foilCtx.lineWidth = SCRATCH_RADIUS * 2;
+      foilCtx.beginPath();
+      foilCtx.moveTo(lastScratchPt[0], lastScratchPt[1]);
+      foilCtx.lineTo(lx, ly);
+      foilCtx.stroke();
+    }
+    foilCtx.beginPath();
+    foilCtx.arc(lx, ly, SCRATCH_RADIUS, 0, Math.PI * 2);
+    foilCtx.fill();
+    foilCtx.restore();
+    lastScratchPt = [lx, ly];
+    spawnSpark(ix, iy, 2);
+    if (voucherPct < 0.99) {
+      const { cleared, total } = countClearedFoilSamples();
+      const denom = Math.max(1, total - foilBaselineCleared);
+      voucherPct = clamp((cleared - foilBaselineCleared) / denom, 0, 1);
+    }
+  } else {
+    lastScratchPt = null;
+  }
+}
+
+function dodgeNoButton(fromX, fromY) {
+  noLastDodge = elapsed;
+  for (let t = 0; t < 24; t++) {
+    const nx = 115 + Math.random() * (W - 230);
+    const ny = 690 + Math.random() * 290;
+    if (
+      dist(nx, ny, fromX, fromY) > NO_REPEL_RADIUS * 1.65 &&
+      dist(nx, ny, yesPos[0], yesPos[1]) > 180
+    ) {
+      noTarget = [nx, ny];
+      break;
+    }
+  }
+  playSfx("button", 0.45);
 }
 
 function resetApp() {
@@ -466,6 +560,7 @@ function resetApp() {
   particles = [];
   snowflakes = [];
   snowActive = false;
+  lastSwitchT = elapsed;
 }
 
 function spawnNextGift() {
@@ -475,6 +570,8 @@ function spawnNextGift() {
   spawnTimer = 0;
   hatNextTimer = 0;
   spawnPos = [W / 2, 920];
+  lastScratchPt = null;
+  if (GIFT_SEQ[giftIndex] === "voucher") voucherEnteredAt = elapsed;
   spawnSpark(W / 2, 820, 22);
   playSfx("snap", 0.55);
 }
@@ -501,6 +598,7 @@ function advanceState() {
     playSfx("ribbon");
     ribbonFlying = true;
     ribbonVel = [480, -340];
+    boxRecoil = 1;
     state = "LID_LIFT";
     stateTime = 0;
   } else if (state === "LID_LIFT") {
@@ -654,7 +752,7 @@ function renderSparklerTrail() {
   for (let i = 1; i < sparklerPts.length; i++) {
     const [x0, y0] = sparklerPts[i - 1];
     const [x1, y1, t1] = sparklerPts[i];
-    if (dist(x0, y0, x1, y1) > 125) continue;
+    if (dist(x0, y0, x1, y1) > 165) continue;
     const a = Math.pow(clamp(1 - (elapsed - t1) / SPARKLER_FADE_S, 0, 1), 1.15);
 
     ctx.strokeStyle = `rgba(255, 145, 35, ${0.28 * a})`;
@@ -672,7 +770,7 @@ function renderSparklerTrail() {
   ctx.restore();
 }
 
-// ---- Main Frame Loop ----
+// ---- Video + Tracking ----
 let lastFrameT = performance.now();
 let lastVideoTime = -1;
 let latestFace = { detected: false, smile: 0, raw: [] };
@@ -698,7 +796,6 @@ function drawMirroredVideo() {
   ctx.drawImage(video, sx, sy, sw, sh, 0, 0, W, H);
   ctx.restore();
 
-  // Subtle cinematic vignette
   const vig = ctx.createRadialGradient(W / 2, H / 2, H * 0.22, W / 2, H / 2, H * 0.72);
   vig.addColorStop(0, "rgba(0,0,0,0)");
   vig.addColorStop(1, "rgba(10,6,10,0.42)");
@@ -720,79 +817,92 @@ function normToCanvas(p) {
     const visibleFrac = srcAspect / targetAspect;
     y = (y - (1 - visibleFrac) / 2) / visibleFrac;
   }
-  // Mirror horizontally to match mirrored webcam
   return [(1 - x) * W, y * H];
 }
 
-function runTracking(tsMs) {
+function runTracking(now, dt) {
   if (video.readyState < 2 || video.currentTime === lastVideoTime) return;
   lastVideoTime = video.currentTime;
 
-  if (faceLandmarker) {
-    const fr = faceLandmarker.detectForVideo(video, tsMs);
-    if (fr.faceLandmarks && fr.faceLandmarks.length > 0) {
-      const lm = fr.faceLandmarks[0];
-      let sl = 0, sr = 0;
-      if (fr.faceBlendshapes && fr.faceBlendshapes.length > 0) {
-        for (const c of fr.faceBlendshapes[0].categories) {
-          if (c.categoryName === "mouthSmileLeft") sl = c.score;
-          if (c.categoryName === "mouthSmileRight") sr = c.score;
-        }
-      }
-      const le = normToCanvas(lm[33]);
-      const re = normToCanvas(lm[263]);
-      const fh = normToCanvas(lm[10]);
-      const tl = normToCanvas(lm[234]);
-      const tr = normToCanvas(lm[454]);
-      // Notice mirrored coords swap left/right eye order
-      const dx = le[0] - re[0];
-      const dy = le[1] - re[1];
-      const roll = (Math.atan2(dy, dx) * 180) / Math.PI;
-      const rawW = dist(tl[0], tl[1], tr[0], tr[1]);
-      const upX = Math.sin((roll * Math.PI) / 180);
-      const upY = -Math.cos((roll * Math.PI) / 180);
+  // Strictly monotonic integer timestamp prevents MediaPipe VIDEO-mode crashes
+  const tsMs = Math.max(lastDetectTsMs + 1, Math.round(now));
+  lastDetectTsMs = tsMs;
 
-      smoothForehead = ema2(smoothForehead, fh[0] + upX * rawW * 0.14, fh[1] + upY * rawW * 0.14, 0.32);
-      headWidthEma = headWidthEma == null ? rawW : 0.3 * rawW + 0.7 * headWidthEma;
-      headRollEma = headRollEma == null ? roll : 0.3 * roll + 0.7 * headRollEma;
-      latestFace = {
-        detected: true,
-        smile: 0.5 * (sl + sr),
-        forehead: smoothForehead,
-        headWidth: headWidthEma,
-        roll: headRollEma,
-        raw: lm.map(normToCanvas),
-      };
-    } else {
-      latestFace = { detected: false, smile: 0, raw: [] };
-    }
+  if (faceLandmarker) {
+    try {
+      const fr = faceLandmarker.detectForVideo(video, tsMs);
+      if (fr.faceLandmarks && fr.faceLandmarks.length > 0) {
+        faceMissingTime = 0;
+        const lm = fr.faceLandmarks[0];
+        let sl = 0, sr = 0;
+        if (fr.faceBlendshapes && fr.faceBlendshapes.length > 0) {
+          for (const c of fr.faceBlendshapes[0].categories) {
+            if (c.categoryName === "mouthSmileLeft") sl = c.score;
+            if (c.categoryName === "mouthSmileRight") sr = c.score;
+          }
+        }
+        const le = normToCanvas(lm[33]);
+        const re = normToCanvas(lm[263]);
+        const fh = normToCanvas(lm[10]);
+        const tl = normToCanvas(lm[234]);
+        const tr = normToCanvas(lm[454]);
+        const dx = le[0] - re[0];
+        const dy = le[1] - re[1];
+        const roll = (Math.atan2(dy, dx) * 180) / Math.PI;
+        const rawW = dist(tl[0], tl[1], tr[0], tr[1]);
+        const upX = Math.sin((roll * Math.PI) / 180);
+        const upY = -Math.cos((roll * Math.PI) / 180);
+
+        smoothForehead = ema2(smoothForehead, fh[0] + upX * rawW * 0.14, fh[1] + upY * rawW * 0.14, 0.32);
+        headWidthEma = headWidthEma == null ? rawW : 0.3 * rawW + 0.7 * headWidthEma;
+        headRollEma = headRollEma == null ? roll : 0.3 * roll + 0.7 * headRollEma;
+        latestFace = {
+          detected: true,
+          smile: 0.5 * (sl + sr),
+          forehead: smoothForehead,
+          headWidth: headWidthEma,
+          roll: headRollEma,
+          raw: lm.map(normToCanvas),
+        };
+      } else {
+        faceMissingTime += dt;
+        if (faceMissingTime > 0.8) {
+          smoothForehead = null;
+          headWidthEma = null;
+          headRollEma = null;
+        }
+        latestFace = { detected: false, smile: 0, raw: [] };
+      }
+    } catch {}
   }
 
   if (handLandmarker) {
-    const hr = handLandmarker.detectForVideo(video, tsMs);
-    if (hr.landmarks && hr.landmarks.length > 0) {
-      const lm = hr.landmarks[0];
-      const th = normToCanvas(lm[4]);
-      const ix = normToCanvas(lm[8]);
-      const d = dist(th[0], th[1], ix[0], ix[1]);
-      smoothIdx = ema2(smoothIdx, ix[0], ix[1], EMA_ALPHA);
-      smoothPinch = ema2(smoothPinch, 0.5 * (th[0] + ix[0]), 0.5 * (th[1] + ix[1]), EMA_ALPHA);
-      if (!isPinching && d < PINCH_GRAB_PX) isPinching = true;
-      else if (isPinching && d > PINCH_RELEASE_PX) isPinching = false;
+    try {
+      const hr = handLandmarker.detectForVideo(video, tsMs);
+      if (hr.landmarks && hr.landmarks.length > 0) {
+        const lm = hr.landmarks[0];
+        const th = normToCanvas(lm[4]);
+        const ix = normToCanvas(lm[8]);
+        const d = dist(th[0], th[1], ix[0], ix[1]);
+        smoothIdx = ema2(smoothIdx, ix[0], ix[1], EMA_ALPHA);
+        smoothPinch = ema2(smoothPinch, 0.5 * (th[0] + ix[0]), 0.5 * (th[1] + ix[1]), EMA_ALPHA);
+        if (!isPinching && d < PINCH_GRAB_PX) isPinching = true;
+        else if (isPinching && d > PINCH_RELEASE_PX) isPinching = false;
 
-      latestHand = {
-        detected: true,
-        idx: smoothIdx,
-        pinch: smoothPinch,
-        isPinching,
-        raw: lm.map(normToCanvas),
-      };
-    } else {
-      isPinching = false;
-      smoothIdx = null;
-      smoothPinch = null;
-      latestHand = { detected: false, idx: null, pinch: null, isPinching: false, raw: [] };
-    }
+        latestHand = {
+          detected: true,
+          idx: smoothIdx,
+          pinch: smoothPinch,
+          isPinching,
+          raw: lm.map(normToCanvas),
+        };
+      } else {
+        isPinching = false;
+        smoothIdx = null;
+        smoothPinch = null;
+        latestHand = { detected: false, idx: null, pinch: null, isPinching: false, raw: [] };
+      }
+    } catch {}
   }
 }
 
@@ -827,14 +937,26 @@ function drawLandmarksOverlay() {
   ctx.restore();
 }
 
+// Unified active pointer (prefers live hand tracking, falls back cleanly to touch/mouse drag)
+function getActiveGrab() {
+  if (latestHand.detected && latestHand.pinch && latestHand.isPinching) return latestHand.pinch;
+  if (pointerDown && pointerPt) return pointerPt;
+  return null;
+}
+function getActivePoint() {
+  if (latestHand.detected && latestHand.idx) return latestHand.idx;
+  if (pointerDown && pointerPt) return pointerPt;
+  return null;
+}
+
 function tick(now) {
-  requestAnimationFrame(tick);
+  rafId = requestAnimationFrame(tick);
   const dt = clamp((now - lastFrameT) / 1000, 0.001, 0.08);
   lastFrameT = now;
   elapsed += dt;
   stateTime += dt;
 
-  runTracking(now);
+  runTracking(now, dt);
   drawMirroredVideo();
 
   // Persistent worn Santa Hat
@@ -852,6 +974,9 @@ function tick(now) {
     ribbonOpacity = Math.max(0, ribbonOpacity - dt * 1.8);
     drawSprite(sprites.ribbon, ribbonPos[0], ribbonPos[1], 1, 18 + (1 - ribbonOpacity) * 45, ribbonOpacity);
   }
+
+  const grabPt = getActiveGrab();
+  const idxPt = getActivePoint();
 
   // FSM Rendering
   if (state === "LOCKED") {
@@ -881,9 +1006,9 @@ function tick(now) {
     const bob = Math.sin(elapsed * 2.2) * 6;
     const bx = BOX_CX, by = BOX_CY + bob;
 
-    if (latestHand.detected && latestHand.pinch && latestHand.isPinching) {
-      const [px, py] = latestHand.pinch;
-      if (!ribbonGrabbed && dist(px, py, ribbonPos[0], ribbonPos[1]) < 145) ribbonGrabbed = true;
+    if (grabPt) {
+      const [px, py] = grabPt;
+      if (!ribbonGrabbed && dist(px, py, ribbonPos[0], ribbonPos[1]) < 155) ribbonGrabbed = true;
       if (ribbonGrabbed) ribbonPos = [px, py];
     } else {
       ribbonGrabbed = false;
@@ -924,9 +1049,9 @@ function tick(now) {
     }
   } else if (state === "LID_LIFT") {
     const baseX = BOX_CX, baseY = BOX_CY + 22, restY = BOX_CY - 118;
-    if (latestHand.detected && latestHand.pinch && latestHand.isPinching) {
-      const [px, py] = latestHand.pinch;
-      if (!lidGrabbed && dist(px, py, lidPos[0], lidPos[1]) < 165) lidGrabbed = true;
+    if (grabPt) {
+      const [px, py] = grabPt;
+      if (!lidGrabbed && dist(px, py, lidPos[0], lidPos[1]) < 175) lidGrabbed = true;
       if (lidGrabbed) {
         lidPos[0] = baseX + (px - baseX) * 0.3;
         lidPos[1] = Math.min(restY + 12, py);
@@ -974,18 +1099,19 @@ function tick(now) {
       const bob = Math.sin(elapsed * 2.2) * 10;
       const sway = Math.sin(elapsed * 1.5) * 4;
       let hovered = false;
-      if (latestHand.detected && latestHand.pinch) {
-        const [px, py] = latestHand.pinch;
-        if (dist(px, py, spawnPos[0], spawnPos[1]) < 145) hovered = true;
-        if (latestHand.isPinching) {
-          if (!spawnGrabbed && hovered) { spawnGrabbed = true; playSfx("button", 0.4); }
-          if (spawnGrabbed) spawnPos = [px, py];
-        } else {
-          spawnGrabbed = false;
+      if (idxPt && dist(idxPt[0], idxPt[1], spawnPos[0], spawnPos[1]) < 145) hovered = true;
+
+      if (grabPt) {
+        const [px, py] = grabPt;
+        if (!spawnGrabbed && dist(px, py, spawnPos[0], spawnPos[1]) < 155) {
+          spawnGrabbed = true;
+          playSfx("button", 0.4);
         }
+        if (spawnGrabbed) spawnPos = [px, py];
       } else {
         spawnGrabbed = false;
       }
+
       if (!spawnGrabbed) {
         const sp = Math.min(1, dt * (spawnTimer < 0.7 ? 6.5 : 9));
         spawnPos[0] += (ax - spawnPos[0]) * sp;
@@ -1019,7 +1145,10 @@ function tick(now) {
         drawText("pinch & pull to open", W / 2, 1135, 19);
       }
     } else {
-      if (gid === "voucher" && !giftUnwrapped) giftUnwrapped = true;
+      if (gid === "voucher" && !giftUnwrapped) {
+        giftUnwrapped = true;
+        voucherEnteredAt = elapsed;
+      }
 
       if (gid === "hat") {
         if (hatWorn) {
@@ -1028,18 +1157,16 @@ function tick(now) {
           if (hatNextTimer >= 1.35) spawnNextGift();
         } else {
           const bob = Math.sin(elapsed * 2.5) * 8;
-          if (latestHand.detected && latestHand.pinch) {
-            const [px, py] = latestHand.pinch;
-            if (latestHand.isPinching) {
-              if (!hatGrabbed && dist(px, py, hatPos[0], hatPos[1]) < 140) hatGrabbed = true;
-              if (hatGrabbed) hatPos = [px, py];
-            } else if (hatGrabbed) {
-              hatGrabbed = false;
-              if (latestFace.detected && latestFace.forehead && dist(hatPos[0], hatPos[1], latestFace.forehead[0], latestFace.forehead[1]) < HAT_SNAP_RADIUS_PX) {
-                hatWorn = true;
-                playSfx("snap");
-                spawnSpark(latestFace.forehead[0], latestFace.forehead[1], 24);
-              }
+          if (grabPt) {
+            const [px, py] = grabPt;
+            if (!hatGrabbed && dist(px, py, hatPos[0], hatPos[1]) < 150) hatGrabbed = true;
+            if (hatGrabbed) hatPos = [px, py];
+          } else if (hatGrabbed) {
+            hatGrabbed = false;
+            if (latestFace.detected && latestFace.forehead && dist(hatPos[0], hatPos[1], latestFace.forehead[0], latestFace.forehead[1]) < HAT_SNAP_RADIUS_PX) {
+              hatWorn = true;
+              playSfx("snap");
+              spawnSpark(latestFace.forehead[0], latestFace.forehead[1], 24);
             }
           }
           if (!hatGrabbed) {
@@ -1050,80 +1177,48 @@ function tick(now) {
           drawText("drag onto your head", W / 2, 1090, 19);
         }
       } else if (gid === "wand") {
-        if (latestHand.detected && latestHand.idx) {
-          const [ix, iy] = latestHand.idx;
-          // Handheld sparkler stick
-          ctx.save();
-          ctx.lineCap = "round";
-          ctx.strokeStyle = "#2a2634";
-          ctx.lineWidth = 9;
-          ctx.beginPath(); ctx.moveTo(ix + 38, iy + 128); ctx.lineTo(ix, iy); ctx.stroke();
-          ctx.strokeStyle = "#f5c85f";
-          ctx.lineWidth = 3;
-          ctx.beginPath(); ctx.moveTo(ix + 38, iy + 128); ctx.lineTo(ix, iy); ctx.stroke();
-          ctx.restore();
-
+        if (idxPt) {
+          const [ix, iy] = idxPt;
           if (iy < 1075) {
+            // Handheld sparkler stick
+            ctx.save();
+            ctx.lineCap = "round";
+            ctx.strokeStyle = "#2a2634";
+            ctx.lineWidth = 9;
+            ctx.beginPath(); ctx.moveTo(ix + 38, iy + 128); ctx.lineTo(ix, iy); ctx.stroke();
+            ctx.strokeStyle = "#f5c85f";
+            ctx.lineWidth = 3;
+            ctx.beginPath(); ctx.moveTo(ix + 38, iy + 128); ctx.lineTo(ix, iy); ctx.stroke();
+            ctx.restore();
+
             sparklerPts.push([ix, iy, elapsed]);
             if (sparklerPts.length > SPARKLER_MAX_PTS) sparklerPts.shift();
             spawnSpark(ix, iy, 4);
             if (elapsed - lastSparkSfx > 0.36) { lastSparkSfx = elapsed; playSfx("sparkle", 0.18); }
-          }
 
-          // Starburst flare at tip
-          const fl = 0.85 + 0.3 * Math.sin(elapsed * 42) + (Math.random() - 0.5) * 0.22;
-          ctx.save();
-          const rad = ctx.createRadialGradient(ix, iy, 2, ix, iy, 44 * fl);
-          rad.addColorStop(0, "rgba(255,255,255,1)");
-          rad.addColorStop(0.25, "rgba(255,225,130,0.85)");
-          rad.addColorStop(1, "rgba(255,150,40,0)");
-          ctx.fillStyle = rad;
-          ctx.beginPath(); ctx.arc(ix, iy, 44 * fl, 0, Math.PI * 2); ctx.fill();
-          for (let k = 0; k < 8; k++) {
-            const ang = elapsed * 2.4 + k * (Math.PI / 4);
-            const len = (k % 2 === 0 ? 52 : 30) * fl;
-            ctx.strokeStyle = "rgba(255,235,175,0.82)";
-            ctx.lineWidth = k % 2 === 0 ? 2.5 : 1.5;
-            ctx.beginPath(); ctx.moveTo(ix, iy); ctx.lineTo(ix + Math.cos(ang) * len, iy + Math.sin(ang) * len); ctx.stroke();
+            const fl = 0.85 + 0.3 * Math.sin(elapsed * 42) + (Math.random() - 0.5) * 0.22;
+            ctx.save();
+            const rad = ctx.createRadialGradient(ix, iy, 2, ix, iy, 44 * fl);
+            rad.addColorStop(0, "rgba(255,255,255,1)");
+            rad.addColorStop(0.25, "rgba(255,225,130,0.85)");
+            rad.addColorStop(1, "rgba(255,150,40,0)");
+            ctx.fillStyle = rad;
+            ctx.beginPath(); ctx.arc(ix, iy, 44 * fl, 0, Math.PI * 2); ctx.fill();
+            for (let k = 0; k < 8; k++) {
+              const ang = elapsed * 2.4 + k * (Math.PI / 4);
+              const len = (k % 2 === 0 ? 52 : 30) * fl;
+              ctx.strokeStyle = "rgba(255,235,175,0.82)";
+              ctx.lineWidth = k % 2 === 0 ? 2.5 : 1.5;
+              ctx.beginPath(); ctx.moveTo(ix, iy); ctx.lineTo(ix + Math.cos(ang) * len, iy + Math.sin(ang) * len); ctx.stroke();
+            }
+            ctx.restore();
           }
-          ctx.restore();
         }
         drawText("draw with your finger", W / 2, 1072, 19);
       } else if (gid === "voucher") {
         drawVoucherUnderlay();
-        if (latestHand.detected && latestHand.idx) {
-          const [ix, iy] = latestHand.idx;
-          const lx = ix - (VOUCHER_CX - VOUCHER_W / 2);
-          const ly = iy - (VOUCHER_CY - VOUCHER_H / 2);
-          if (lx >= 0 && lx < VOUCHER_W && ly >= 0 && ly < VOUCHER_H) {
-            foilCtx.save();
-            foilCtx.globalCompositeOperation = "destination-out";
-            foilCtx.lineCap = "round";
-            if (lastScratchPt) {
-              foilCtx.lineWidth = SCRATCH_RADIUS * 2;
-              foilCtx.beginPath();
-              foilCtx.moveTo(lastScratchPt[0], lastScratchPt[1]);
-              foilCtx.lineTo(lx, ly);
-              foilCtx.stroke();
-            }
-            foilCtx.beginPath();
-            foilCtx.arc(lx, ly, SCRATCH_RADIUS, 0, Math.PI * 2);
-            foilCtx.fill();
-            foilCtx.restore();
-            lastScratchPt = [lx, ly];
-            spawnSpark(ix, iy, 2);
-            if (voucherPct < 0.99) {
-              const data = foilCtx.getImageData(0, 0, VOUCHER_W, VOUCHER_H).data;
-              let cleared = 0;
-              for (let i = 3; i < data.length; i += 16) if (data[i] < 40) cleared++;
-              voucherPct = clamp(cleared / (data.length / 16), 0, 1);
-            }
-          } else {
-            lastScratchPt = null;
-          }
-        } else {
-          lastScratchPt = null;
-        }
+        if (idxPt) scratchAt(idxPt[0], idxPt[1]);
+        else lastScratchPt = null;
         ctx.drawImage(foilCanvas, VOUCHER_CX - VOUCHER_W / 2, VOUCHER_CY - VOUCHER_H / 2);
         const pct = Math.round(voucherPct * 100);
         drawText(pct < 45 ? "scratch to reveal" : `${pct}% revealed`, W / 2, 1068, 19);
@@ -1134,16 +1229,7 @@ function tick(now) {
         if (latestHand.detected && latestHand.idx) {
           const [ix, iy] = latestHand.idx;
           if (dist(ix, iy, noPos[0], noPos[1]) < NO_REPEL_RADIUS && elapsed - noLastDodge > 0.16) {
-            noLastDodge = elapsed;
-            for (let t = 0; t < 18; t++) {
-              const nx = 115 + Math.random() * (W - 230);
-              const ny = 680 + Math.random() * 315;
-              if (dist(nx, ny, ix, iy) > NO_REPEL_RADIUS * 1.65 && dist(nx, ny, yesPos[0], yesPos[1]) > 175) {
-                noTarget = [nx, ny];
-                break;
-              }
-            }
-            playSfx("button", 0.45);
+            dodgeNoButton(ix, iy);
           }
           if (dist(ix, iy, yesPos[0], yesPos[1]) < 68) {
             playSfx("confirm");
@@ -1159,8 +1245,9 @@ function tick(now) {
       if (gid === "wand" || gid === "voucher") {
         const nx = W / 2, ny = 1135;
         drawPill("next →", nx, ny, 156, 48, "rgba(255,250,244,0.88)", "rgba(210,195,175,0.55)", "#2a201c", 19);
-        const probe = (latestHand.detected && latestHand.isPinching) ? latestHand.pinch : latestHand.idx;
-        if (probe && elapsed - lastSwitchT > 0.65 && Math.abs(probe[0] - nx) < 86 && Math.abs(probe[1] - ny) < 30) {
+        const probe = grabPt || (latestHand.detected ? latestHand.idx : null);
+        const safeAfter = gid === "voucher" ? (elapsed - voucherEnteredAt) > 0.9 : true;
+        if (safeAfter && probe && elapsed - lastSwitchT > 0.7 && Math.abs(probe[0] - nx) < 86 && Math.abs(probe[1] - ny) < 30) {
           lastSwitchT = elapsed;
           spawnNextGift();
         }
@@ -1171,7 +1258,7 @@ function tick(now) {
       spawnConfetti(180 + Math.random() * 360, 680, 48, 460);
     }
     drawConfirmedTicket(1 + 0.025 * Math.sin(elapsed * 4.5));
-    drawText("tap ↺ to replay", W / 2, 1140, 17);
+    drawPill("replay", replayPillPos[0], replayPillPos[1], 148, 46, "rgba(255,250,244,0.88)", "rgba(210,195,175,0.55)", "#2a201c", 18);
   }
 
   // Decay & draw flying main lid + mini lids + glow flash
@@ -1224,24 +1311,59 @@ function tick(now) {
   drawText("Secret Santa", W / 2, 48, 26, "#fffaf4", 600);
 }
 
-// ---- Pointer/touch fallback for voucher & date buttons on phones ----
+// ---- Pointer / Touch Support ----
 function canvasPointFromEvent(e) {
   const rect = canvas.getBoundingClientRect();
   return [((e.clientX - rect.left) / rect.width) * W, ((e.clientY - rect.top) / rect.height) * H];
 }
+
 canvas.addEventListener("pointerdown", (e) => {
+  pointerDown = true;
   const [x, y] = canvasPointFromEvent(e);
+  pointerPt = [x, y];
+
+  if (state === "CONFIRMED") {
+    if (Math.abs(x - replayPillPos[0]) < 84 && Math.abs(y - replayPillPos[1]) < 30) {
+      resetApp();
+    }
+    return;
+  }
+
   if (state === "EXPLORE" && giftUnwrapped) {
     const gid = GIFT_SEQ[giftIndex];
     if ((gid === "wand" || gid === "voucher") && Math.abs(x - W / 2) < 86 && Math.abs(y - 1135) < 30) {
+      lastSwitchT = elapsed;
       spawnNextGift();
-    } else if (gid === "date" && dist(x, y, yesPos[0], yesPos[1]) < 78) {
-      playSfx("confirm");
-      spawnConfetti(W / 2, 780, 165, 640);
-      state = "CONFIRMED";
-      stateTime = 0;
+    } else if (gid === "date") {
+      if (dist(x, y, noPos[0], noPos[1]) < 95) {
+        dodgeNoButton(x, y);
+      } else if (dist(x, y, yesPos[0], yesPos[1]) < 88) {
+        playSfx("confirm");
+        spawnConfetti(W / 2, 780, 165, 640);
+        state = "CONFIRMED";
+        stateTime = 0;
+      }
     }
   }
+});
+
+canvas.addEventListener("pointermove", (e) => {
+  const pt = canvasPointFromEvent(e);
+  pointerPt = pt;
+  if (state === "EXPLORE" && giftUnwrapped && GIFT_SEQ[giftIndex] === "date") {
+    if (dist(pt[0], pt[1], noPos[0], noPos[1]) < NO_REPEL_RADIUS && elapsed - noLastDodge > 0.16) {
+      dodgeNoButton(pt[0], pt[1]);
+    }
+  }
+});
+
+window.addEventListener("pointerup", () => {
+  pointerDown = false;
+  lastScratchPt = null;
+});
+window.addEventListener("pointercancel", () => {
+  pointerDown = false;
+  lastScratchPt = null;
 });
 
 // ---- Controls & Hotkeys ----
@@ -1249,20 +1371,55 @@ document.getElementById("btn-landmarks").onclick = () => (showLandmarks = !showL
 document.getElementById("btn-clear").onclick = () => (sparklerPts = []);
 document.getElementById("btn-skip").onclick = advanceState;
 document.getElementById("btn-reset").onclick = resetApp;
+const muteBtn = document.getElementById("btn-mute");
+if (muteBtn) {
+  muteBtn.onclick = () => {
+    audioMuted = !audioMuted;
+    muteBtn.textContent = audioMuted ? "♪×" : "♪";
+  };
+}
 
 window.addEventListener("keydown", (e) => {
   const k = e.key.toLowerCase();
   if (k === "l") showLandmarks = !showLandmarks;
   else if (k === "c") sparklerPts = [];
   else if (k === "r") resetApp();
+  else if (k === "m" && muteBtn) muteBtn.click();
   else if (e.code === "Space") { e.preventDefault(); advanceState(); }
 });
 
 // ---- Boot ----
+async function createLandmarkers(vision, delegate) {
+  return Promise.all([
+    FaceLandmarker.createFromOptions(vision, {
+      baseOptions: {
+        modelAssetPath:
+          "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+        delegate,
+      },
+      runningMode: "VIDEO",
+      numFaces: 1,
+      outputFaceBlendshapes: true,
+    }),
+    HandLandmarker.createFromOptions(vision, {
+      baseOptions: {
+        modelAssetPath:
+          "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+        delegate,
+      },
+      runningMode: "VIDEO",
+      numHands: 1,
+    }),
+  ]);
+}
+
 async function start() {
   startBtn.disabled = true;
   statusMsg.textContent = "Loading assets...";
   try {
+    // Unlock audio strictly inside the click gesture for iOS Safari
+    const audioInitPromise = initAudio();
+
     const [boxBase, boxLid, ribbon, hat, padlock, foil] = await Promise.all([
       loadImage("assets/box_base.png"),
       loadImage("assets/box_lid.png"),
@@ -1275,6 +1432,9 @@ async function start() {
     resetFoil();
 
     statusMsg.textContent = "Starting camera...";
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      throw new Error("Camera access requires HTTPS or localhost.");
+    }
     const stream = await navigator.mediaDevices.getUserMedia({
       video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } },
       audio: false,
@@ -1286,34 +1446,23 @@ async function start() {
     const vision = await FilesetResolver.forVisionTasks(
       "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
     );
-    [faceLandmarker, handLandmarker] = await Promise.all([
-      FaceLandmarker.createFromOptions(vision, {
-        baseOptions: {
-          modelAssetPath:
-            "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
-          delegate: "GPU",
-        },
-        runningMode: "VIDEO",
-        numFaces: 1,
-        outputFaceBlendshapes: true,
-      }),
-      HandLandmarker.createFromOptions(vision, {
-        baseOptions: {
-          modelAssetPath:
-            "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
-          delegate: "GPU",
-        },
-        runningMode: "VIDEO",
-        numHands: 1,
-      }),
-    ]);
+    try {
+      [faceLandmarker, handLandmarker] = await createLandmarkers(vision, "GPU");
+    } catch {
+      statusMsg.textContent = "Switching to compatibility mode...";
+      [faceLandmarker, handLandmarker] = await createLandmarkers(vision, "CPU");
+    }
+
+    await audioInitPromise;
 
     startOverlay.classList.add("hidden");
     lastFrameT = performance.now();
-    requestAnimationFrame(tick);
+    if (!rafId) rafId = requestAnimationFrame(tick);
   } catch (err) {
     console.error(err);
-    statusMsg.textContent = `Could not start: ${err.message || err}`;
+    statusMsg.textContent = err.name === "NotAllowedError"
+      ? "Camera permission denied. Please allow camera access and try again."
+      : `Could not start: ${err.message || err}`;
     startBtn.disabled = false;
   }
 }

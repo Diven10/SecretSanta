@@ -206,6 +206,7 @@ class SecretSantaARApp:
         # Gift 3: Scratch-Off Voucher
         self.foil_live = self.spr_foil_master.copy()
         self.foil_alpha = np.ascontiguousarray(self.spr_foil_master[:, :, 3].copy())
+        self.foil_opaque_total = max(1, int(np.count_nonzero(self.foil_alpha > 0)))
         self.last_scratch_pt: Optional[tuple[int, int]] = None
         self.voucher_scratched_pct = 0.0
 
@@ -761,22 +762,21 @@ class SecretSantaARApp:
 
         bob = math.sin(self.elapsed * 2.5) * 8.0
         hand = tracking.hand
-        if hand.detected and hand.pinch_xy is not None:
+        if hand.detected and hand.pinch_xy is not None and hand.is_pinching:
             px, py = hand.pinch_xy
-            if hand.is_pinching:
-                if not self.hat_grabbed and self._dist((px, py), (self.hat_pos[0], self.hat_pos[1])) < 140:
-                    self.hat_grabbed = True
-                if self.hat_grabbed:
-                    self.hat_pos[0] = px
-                    self.hat_pos[1] = py
-            elif self.hat_grabbed:
-                self.hat_grabbed = False
-                if tracking.face.detected and tracking.face.forehead_xy is not None:
-                    if self._dist((self.hat_pos[0], self.hat_pos[1]), tracking.face.forehead_xy) < config.HAT_SNAP_RADIUS_PX:
-                        self.hat_worn = True
-                        self.sound.play("snap")
-                        self.particles.spawn_spark(tracking.face.forehead_xy[0], tracking.face.forehead_xy[1], count=24)
-                        return
+            if not self.hat_grabbed and self._dist((px, py), (self.hat_pos[0], self.hat_pos[1])) < 150:
+                self.hat_grabbed = True
+            if self.hat_grabbed:
+                self.hat_pos[0] = px
+                self.hat_pos[1] = py
+        elif self.hat_grabbed:
+            self.hat_grabbed = False
+            if tracking.face.detected and tracking.face.forehead_xy is not None:
+                if self._dist((self.hat_pos[0], self.hat_pos[1]), tracking.face.forehead_xy) < config.HAT_SNAP_RADIUS_PX:
+                    self.hat_worn = True
+                    self.sound.play("snap")
+                    self.particles.spawn_spark(tracking.face.forehead_xy[0], tracking.face.forehead_xy[1], count=24)
+                    return
 
         # Snap instantly while hovering near forehead even before release? No, prompt says release near forehead.
         if not self.hat_grabbed:
@@ -895,9 +895,9 @@ class SecretSantaARApp:
                 self.last_scratch_pt = (lx, ly)
                 self.particles.spawn_spark(ix, iy, count=2)
                 if self.voucher_scratched_pct < 0.99:
-                    zero_px = np.count_nonzero(self.foil_alpha == 0)
-                    total_px = config.VOUCHER_WIDTH * config.VOUCHER_HEIGHT
-                    self.voucher_scratched_pct = min(1.0, zero_px / max(1, total_px))
+                    remaining_px = int(np.count_nonzero(self.foil_alpha > 0))
+                    cleared_px = max(0, self.foil_opaque_total - remaining_px)
+                    self.voucher_scratched_pct = min(1.0, cleared_px / self.foil_opaque_total)
             else:
                 self.last_scratch_pt = None
         else:
